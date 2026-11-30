@@ -1,18 +1,15 @@
 from __future__ import annotations
 
-import os
-import math
+import re
 import secrets
-import base64
-
 from io import BytesIO
 from pathlib import Path
 from typing import List
-from uuid import uuid4
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 APP_DIR = Path(__file__).resolve().parent
@@ -24,41 +21,59 @@ MAX_SIDE = 1600
 JPEG_QUALITY = 82
 PNG_COMPRESS_LEVEL = 6
 
+MAX_FILES_PER_REQUEST = 20
+MAX_UPLOAD_BYTES = 25 * 1024 * 1024      # per file
+MAX_PIXELS = 50_000_000                  # decoded size guard (decompression bombs)
+
+# 16 random bytes = 128 bits of entropy -> 22 URL-safe characters.
+#FILENAME_ENTROPY_BYTES = 16
+FILENAME_ENTROPY_BYTES = 10
+
+FILENAME_RE = re.compile(r"[A-Za-z0-9_-]{1,64}\.(?:png|jpg)")
+
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 STATIC_DIR.mkdir(parents=True, exist_ok=True)
 
 app = FastAPI(title="Image Upload Service")
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
-def generate_unique_filename(directory: str, extension: str, length: int = 22) -> str:
+
+# --------------------------------------------------------------------------
+# Storage
+# --------------------------------------------------------------------------
+
+def save_with_unique_name(directory: Path, data: bytes, extension: str) -> str:
     """
-    Generate a unique URL-safe Base64 filename.
+    Write `data` to a new file with an unguessable name and return the filename.
 
-    Args:
-        directory: Directory to check for collisions.
-        extension: File extension with or without the leading dot.
-        length: Length of the Base64URL filename.
-
-    Returns:
-        Filename including extension (e.g. "AbCdEf123.png").
+    The name comes from secrets.token_urlsafe(). The file is created with
+    mode "x" (O_EXCL), so the existence check and the creation are one atomic
+    step; there is no window in which two requests can pick the same name.
     """
     extension = extension.lstrip(".")
 
-    # Number of random bytes needed to produce at least `length`
-    # Base64 chars. Every 3 bytes become 4 chars.
-    num_bytes = math.ceil(length * 3 / 4)
-
     while True:
-        name = base64.urlsafe_b64encode(secrets.token_bytes(num_bytes))
-        name = name.rstrip(b"=").decode("ascii")[:length]
+        filename = f"{secrets.token_urlsafe(FILENAME_ENTROPY_BYTES)}.{extension}"
+        path = directory / filename
+        try:
+            with open(path, "xb") as fh:
+                fh.write(data)
+        except FileExistsError:
+            continue
+        except BaseException:
+            path.unlink(missing_ok=True)  # don't leave a partial file behind
+            raise
+        return filename
 
-        filename = f"{name}.{extension}"
-        if not os.path.exists(os.path.join(directory, filename)):
-            return filename
+
+# --------------------------------------------------------------------------
+# Image processing
+# --------------------------------------------------------------------------
 
 def has_transparency(img: Image.Image) -> bool:
     if img.mode in ("RGBA", "LA", "PA"):
-        return True
+        # An alpha channel that is fully opaque is not real transparency.
+        return img.getchannel("A").getextrema()[0] < 255
     return "transparency" in img.info
 
 
@@ -87,7 +102,13 @@ def normalize_for_save(img: Image.Image, output_format: str) -> Image.Image:
         return img
 
     # PNG
-    if img.mode in ("CMYK", "YCbCr", "LAB", "HSV", "I;16", "I", "F", "P"):
+    if img.mode in ("RGBA", "LA"):
+        if not has_transparency(img):
+            # Opaque alpha channel: drop it, it only costs bytes.
+            return img.convert("RGB" if img.mode == "RGBA" else "L")
+        return img
+
+    if img.mode in ("CMYK", "YCbCr", "LAB", "HSV", "I;16", "I", "F", "P", "PA"):
         img = img.convert("RGBA" if has_transparency(img) else "RGB")
     return img
 
@@ -95,6 +116,10 @@ def normalize_for_save(img: Image.Image, output_format: str) -> Image.Image:
 def process_image(data: bytes) -> tuple[bytes, str]:
     try:
         with Image.open(BytesIO(data)) as img:
+            # Dimensions are known after open() but before the expensive decode.
+            if img.width * img.height > MAX_PIXELS:
+                raise HTTPException(status_code=413, detail="Image dimensions too large")
+
             img.load()
 
             output_format = "PNG" if should_use_png(img) else "JPEG"
@@ -122,23 +147,29 @@ def process_image(data: bytes) -> tuple[bytes, str]:
             )
             return out.getvalue(), "png"
 
+    # UnidentifiedImageError is a subclass of OSError, so it must come first.
     except UnidentifiedImageError as exc:
         raise HTTPException(status_code=415, detail="Unsupported image format") from exc
-    except OSError as exc:
+    except Image.DecompressionBombError as exc:
+        raise HTTPException(status_code=413, detail="Image dimensions too large") from exc
+    except (OSError, ValueError, SyntaxError, EOFError) as exc:
+        # Pillow raises these for truncated or corrupt files.
         raise HTTPException(status_code=400, detail="Failed to process image") from exc
 
 
-def validate_download_filename(filename: str) -> str:
-    # Accept only basename-style filenames like abc123.jpg / abc123.png
-    if Path(filename).name != filename:
-        raise HTTPException(status_code=400, detail="Invalid filename")
+async def read_limited(file: UploadFile, limit: int) -> bytes:
+    """Read an upload in chunks and abort as soon as it exceeds `limit` bytes."""
+    buf = bytearray()
+    while chunk := await file.read(1024 * 1024):
+        buf += chunk
+        if len(buf) > limit:
+            raise HTTPException(status_code=413, detail="File too large")
+    return bytes(buf)
 
-    suffix = Path(filename).suffix.lower()
-    if suffix not in (".png", ".jpg"):
-        raise HTTPException(status_code=404, detail="File not found")
 
-    return filename
-
+# --------------------------------------------------------------------------
+# Routes
+# --------------------------------------------------------------------------
 
 @app.get("/")
 def index() -> FileResponse:
@@ -149,18 +180,22 @@ def index() -> FileResponse:
 async def upload_images(files: List[UploadFile] = File(...)):
     if not files:
         raise HTTPException(status_code=400, detail="No files uploaded")
+    if len(files) > MAX_FILES_PER_REQUEST:
+        raise HTTPException(status_code=413, detail="Too many files")
+
+    # Process everything first so a bad file doesn't leave earlier files
+    # from the same request orphaned on disk.
+    processed_files: list[tuple[bytes, str]] = []
+    for file in files:
+        raw = await read_limited(file, MAX_UPLOAD_BYTES)
+        # CPU-bound: run in a worker thread so the event loop stays responsive.
+        processed_files.append(await run_in_threadpool(process_image, raw))
 
     results = []
-
-    for file in files:
-        raw = await file.read()
-        processed, ext = process_image(raw)
-
-#        guid = uuid4().hex
-#        filename = f"{guid}.{ext}"
-        filename = generate_unique_filename(UPLOAD_DIR, ext, 10)
-        path = UPLOAD_DIR / filename
-        path.write_bytes(processed)
+    for processed, ext in processed_files:
+        filename = await run_in_threadpool(
+            save_with_unique_name, UPLOAD_DIR, processed, ext
+        )
 
         # Relative URL: path-agnostic behind proxies and subpaths.
         results.append(
@@ -176,13 +211,23 @@ async def upload_images(files: List[UploadFile] = File(...)):
 
 @app.get("/files/{filename}")
 def download_file(filename: str):
-    filename = validate_download_filename(filename)
-    path = UPLOAD_DIR / filename
+    # Strict allow-list: only names we could have generated.
+    if not FILENAME_RE.fullmatch(filename):
+        raise HTTPException(status_code=404, detail="File not found")
 
-    if not path.exists():
+    path = UPLOAD_DIR / filename
+    if not path.is_file():
         raise HTTPException(status_code=404, detail="File not found")
 
     media_type = "image/png" if filename.endswith(".png") else "image/jpeg"
-#    return FileResponse(path, media_type=media_type, filename=filename)
-    return FileResponse(path, media_type=media_type)
-
+    return FileResponse(
+        path,
+        media_type=media_type,
+        headers={
+            # Names are random and never reused, so content is immutable.
+            "Cache-Control": "public, max-age=31536000, immutable",
+            "X-Content-Type-Options": "nosniff",
+            # Link is the only access control: keep it out of search indexes.
+            "X-Robots-Tag": "noindex, noimageindex",
+        },
+    )
